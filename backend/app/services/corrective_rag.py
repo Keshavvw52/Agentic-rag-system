@@ -105,16 +105,17 @@ def decide_crag_action(labels: list[ChunkLabel]) -> str:
         return "FALLBACK"
 
     correct = labels.count(ChunkLabel.CORRECT)
-    ambiguous = labels.count(ChunkLabel.AMBIGUOUS)
     incorrect = labels.count(ChunkLabel.INCORRECT)
     total = len(labels)
 
-    correct_ratio = correct / total
-    incorrect_ratio = incorrect / total
-
-    if correct_ratio >= 0.5:
+    # Retrieval always returns the top-k chunks across *all* of the user's
+    # documents, so most of them are naturally unrelated to a specific
+    # question. As in the CRAG paper, a single CORRECT chunk is enough to
+    # answer from the documents (irrelevant chunks are filtered out before
+    # generation). Only fall back to the web when nothing is relevant.
+    if correct >= 1:
         return "PROCEED"
-    elif incorrect_ratio >= 0.6:
+    elif incorrect == total:
         return "FALLBACK"
     else:
         return "RETRY"
