@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { motion, AnimatePresence } from 'framer-motion'
 import {
-  Send, Upload, Loader2, FileText, Trash2,
+  Send, Paperclip, Loader2, FileText, X,
   Zap, ChevronRight, AlertCircle, CheckCircle2, PlusCircle
 } from 'lucide-react'
 import ReactMarkdown from 'react-markdown'
@@ -21,10 +21,12 @@ export default function QueryPage() {
     agenticResult, isLoading, error,
     setQuery, setAgenticResult, setLoading, setError, reset
   } = useQueryStore()
-  const { documents, setDocuments, addDocument, removeDocument } = useDashboardStore()
+  const { documents, addDocument } = useDashboardStore()
 
   const [inputValue, setInputValue] = useState('')
   const [isDragging, setIsDragging] = useState(false)
+  // Files picked/dropped but not sent yet: they wait in the typing area.
+  const [pendingFiles, setPendingFiles] = useState<File[]>([])
   const [uploadingFile, setUploadingFile] = useState<string | null>(null)
   const [uploadedInChat, setUploadedInChat] = useState<Document[]>([])
   const [streamingAnswer, setStreamingAnswer] = useState('')
@@ -32,27 +34,60 @@ export default function QueryPage() {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
 
-  // Load documents on mount
-  useEffect(() => {
-    documentsApi.list().then(({ data }) => setDocuments(data.documents))
-  }, [setDocuments])
+  const isSending = isLoading || Boolean(uploadingFile)
+  const canSend = !isSending && (inputValue.trim().length > 0 || pendingFiles.length > 0)
 
-  const handleQuery = async () => {
-    const q = inputValue.trim()
-    if (!q) return
-    if (documents.length === 0) {
-      toast.error('Please upload at least one document first')
-      return
+  const addPendingFiles = (files: FileList | File[]) => {
+    const allowed = ['pdf', 'txt', 'docx', 'doc', 'md']
+    const accepted: File[] = []
+    for (const file of Array.from(files)) {
+      const ext = file.name.split('.').pop()?.toLowerCase() || ''
+      if (!allowed.includes(ext)) {
+        toast.error(`"${file.name}" is not supported. Use PDF, TXT, DOCX, DOC or MD.`)
+        continue
+      }
+      if (file.size > 50 * 1024 * 1024) {
+        toast.error(`"${file.name}" is larger than 50 MB.`)
+        continue
+      }
+      accepted.push(file)
     }
+    if (accepted.length === 0) return
+    setPendingFiles(prev => {
+      const key = (f: File) => `${f.name}:${f.size}:${f.lastModified}`
+      const existing = new Set(prev.map(key))
+      return [...prev, ...accepted.filter(f => !existing.has(key(f)))]
+    })
+    textareaRef.current?.focus()
+  }
 
+  const removePendingFile = (index: number) => {
+    setPendingFiles(prev => prev.filter((_, i) => i !== index))
+  }
+
+  /** Upload attached files one by one. Returns false if any upload failed. */
+  const uploadPendingFiles = async (files: File[]): Promise<boolean> => {
+    let allOk = true
+    for (const file of files) {
+      setUploadingFile(file.name)
+      try {
+        const { data } = await documentsApi.upload(file)
+        addDocument(data)
+        setUploadedInChat(prev => [...prev, data])
+        setPendingFiles(prev => prev.filter(f => f !== file))
+      } catch {
+        allOk = false // error toast handled by interceptor; file stays attached
+      }
+    }
+    setUploadingFile(null)
+    return allOk
+  }
+
+  const runQuery = async (q: string) => {
     reset()
     setStreamingAnswer('')
     setStreamStatus('Preparing query...')
     setQuery(q)
-    setInputValue('')
-    if (textareaRef.current) {
-      textareaRef.current.value = ''
-    }
     setLoading(true)
     setError(null)
 
@@ -83,41 +118,55 @@ export default function QueryPage() {
     }
   }
 
-  const handleFileUpload = async (file: File) => {
-    setUploadingFile(file.name)
-    try {
-      const { data } = await documentsApi.upload(file)
-      addDocument(data)
-      setUploadedInChat(prev => [data, ...prev])
-      toast.success(`"${file.name}" uploaded and indexed!`)
-    } catch {
-      // handled by interceptor
-    } finally {
-      setUploadingFile(null)
-    }
-  }
+  const handleSend = async () => {
+    if (!canSend) return
+    const q = inputValue.trim()
+    const files = [...pendingFiles]
 
-  const handleDeleteDoc = async (id: string, name: string) => {
-    try {
-      await documentsApi.delete(id)
-      removeDocument(id)
-      toast.success(`"${name}" deleted`)
-    } catch {
-      toast.error(`Failed to delete "${name}"`)
+    if (files.length === 0 && documents.length === 0) {
+      toast.error('Please attach at least one document first')
+      return
+    }
+
+    setInputValue('')
+    if (textareaRef.current) {
+      textareaRef.current.value = ''
+    }
+
+    if (files.length > 0) {
+      if (!q) {
+        // A fresh upload without a question starts a clean view.
+        reset()
+        setError(null)
+      }
+      const ok = await uploadPendingFiles(files)
+      if (!ok) {
+        // Keep the question so the user can retry after fixing the upload.
+        if (q) setInputValue(q)
+        return
+      }
+      if (files.length === 1) {
+        toast.success(`"${files[0].name}" uploaded and indexed!`)
+      } else {
+        toast.success(`${files.length} documents uploaded and indexed!`)
+      }
+    }
+
+    if (q) {
+      await runQuery(q)
     }
   }
 
   const handleDrop = (e: React.DragEvent) => {
     e.preventDefault()
     setIsDragging(false)
-    const file = e.dataTransfer.files[0]
-    if (file) handleFileUpload(file)
+    if (e.dataTransfer.files.length > 0) addPendingFiles(e.dataTransfer.files)
   }
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
-      handleQuery()
+      handleSend()
     }
   }
 
@@ -126,6 +175,7 @@ export default function QueryPage() {
     setQuery('')
     setInputValue('')
     setUploadedInChat([])
+    setPendingFiles([])
     setStreamingAnswer('')
     setStreamStatus('')
     if (textareaRef.current) {
@@ -135,40 +185,6 @@ export default function QueryPage() {
 
   return (
     <div className="flex h-screen overflow-hidden p-4 gap-4">
-      {/* Left Panel: Documents */}
-      <div className="w-72 flex-shrink-0 organic-card flex flex-col overflow-hidden">
-        <div className="p-5 border-b border-timber/60">
-          <h2 className="text-sm font-bold text-surface-950">Documents</h2>
-          <p className="text-xs text-surface-800 mt-0.5">Upload history</p>
-        </div>
-
-        {/* Document list */}
-        <div className="flex-1 overflow-y-auto p-3 space-y-1.5">
-          {documents.length === 0 ? (
-            <p className="text-xs text-surface-800 text-center py-8">No documents yet</p>
-          ) : (
-            documents.map(doc => (
-              <div
-                key={doc.id}
-                className="group flex items-start gap-2 p-2.5 rounded-2xl hover:bg-sand/40 transition-all"
-              >
-                <FileText className="w-4 h-4 text-brand-600 flex-shrink-0 mt-0.5" />
-                <div className="flex-1 min-w-0">
-                  <p className="text-xs text-surface-950 truncate font-bold">{doc.filename}</p>
-                  <p className="text-xs text-surface-800">{doc.chunk_count} chunks</p>
-                </div>
-                <button
-                  onClick={() => handleDeleteDoc(doc.id, doc.filename)}
-                  className="opacity-0 group-hover:opacity-100 text-surface-800 hover:text-red-700 transition-all flex-shrink-0"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            ))
-          )}
-        </div>
-      </div>
-
       {/* Main Query Area */}
       <div className="flex-1 flex flex-col overflow-hidden organic-panel">
         {/* Header */}
@@ -215,7 +231,7 @@ export default function QueryPage() {
                 </div>
                 <h3 className="font-display text-2xl font-bold text-surface-950 mb-2">Ask anything</h3>
                 <p className="text-surface-800 text-sm">
-                  Upload documents from the typing box, then ask a question. The agent will classify your query,
+                  Attach documents with the paperclip (or drag them here), add a question if you like, and press send. The agent will classify your query,
                   route it optimally, verify the answer, and score its confidence.
                 </p>
                 <div className="mt-6 flex flex-wrap gap-2 justify-center">
@@ -249,7 +265,7 @@ export default function QueryPage() {
                     <div className="min-w-0">
                       <p className="text-xs text-surface-800 mb-0.5">Uploading document</p>
                       <p className="text-sm font-bold text-surface-950 truncate">{uploadingFile}</p>
-                      <p className="text-xs text-surface-800">Indexing now… it will appear in document history.</p>
+                      <p className="text-xs text-surface-800">Indexing now… it will appear under Documents in the sidebar.</p>
                     </div>
                   </div>
                 </motion.div>
@@ -268,7 +284,7 @@ export default function QueryPage() {
                     <div className="min-w-0">
                       <p className="text-xs text-surface-800 mb-0.5">Uploaded document</p>
                       <p className="text-sm font-bold text-surface-950 truncate">{doc.filename}</p>
-                      <p className="text-xs text-surface-800">{doc.chunk_count} chunks indexed · saved in document history</p>
+                      <p className="text-xs text-surface-800">{doc.chunk_count} chunks indexed · saved under Documents</p>
                     </div>
                   </div>
                 </motion.div>
@@ -441,47 +457,88 @@ export default function QueryPage() {
               isDragging ? 'bg-brand-500/10 ring-2 ring-brand-500/30' : ''
             }`}
           >
-            <div className="flex-1 relative flex items-end gap-2 organic-input rounded-[1.5rem] px-3 py-2">
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={Boolean(uploadingFile)}
-                title="Upload a document"
-                className="mb-1 flex-shrink-0 w-9 h-9 rounded-full bg-sand/60 hover:bg-sand border border-timber/60 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center transition-all"
-              >
-                {uploadingFile ? (
-                  <Loader2 className="w-4 h-4 text-brand-600 animate-spin" />
-                ) : (
-                  <Upload className="w-4 h-4 text-brand-700" />
-                )}
-              </button>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".pdf,.txt,.docx,.doc,.md"
-                className="hidden"
-                onChange={e => {
-                  const file = e.target.files?.[0]
-                  if (file) handleFileUpload(file)
-                  e.target.value = ''
-                }}
-              />
-              <textarea
-                ref={textareaRef}
-                value={inputValue}
-                onChange={e => setInputValue(e.target.value)}
-                onKeyDown={handleKeyDown}
-                placeholder={uploadingFile ? `Indexing ${uploadingFile}...` : 'Upload or ask a question about your documents… (Enter to send)'}
-                rows={2}
-                className="w-full bg-transparent px-1 py-2 text-sm resize-none outline-none placeholder:text-surface-800"
-              />
+            <div className="flex-1 relative organic-input rounded-[1.5rem] px-3 py-2">
+              {/* Attached files waiting to be sent */}
+              {pendingFiles.length > 0 && (
+                <div className="flex flex-wrap gap-2 px-1 pt-1 pb-2">
+                  {pendingFiles.map((file, index) => {
+                    const isUploading = uploadingFile === file.name
+                    return (
+                      <div
+                        key={`${file.name}:${file.size}:${file.lastModified}`}
+                        className="flex items-center gap-2 max-w-[16rem] pl-2.5 pr-1.5 py-1.5 rounded-2xl bg-sand/60 border border-timber/60"
+                      >
+                        {isUploading ? (
+                          <Loader2 className="w-4 h-4 text-brand-600 animate-spin flex-shrink-0" />
+                        ) : (
+                          <FileText className="w-4 h-4 text-brand-600 flex-shrink-0" />
+                        )}
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-surface-950 truncate">{file.name}</p>
+                          <p className="text-[10px] text-surface-800">
+                            {isUploading ? 'Uploading…' : formatFileSize(file.size)}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => removePendingFile(index)}
+                          disabled={isSending}
+                          title="Remove attachment"
+                          aria-label={`Remove ${file.name}`}
+                          className="flex-shrink-0 w-5 h-5 rounded-full hover:bg-sand flex items-center justify-center text-surface-800 hover:text-red-700 disabled:opacity-40 disabled:cursor-not-allowed transition-all"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </div>
+                    )
+                  })}
+                </div>
+              )}
+              <div className="flex items-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={isSending}
+                  title="Attach documents"
+                  className="mb-1 flex-shrink-0 w-9 h-9 rounded-full bg-sand/60 hover:bg-sand border border-timber/60 disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center transition-all"
+                >
+                  <Paperclip className="w-4 h-4 text-brand-700" />
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  accept=".pdf,.txt,.docx,.doc,.md"
+                  className="hidden"
+                  onChange={e => {
+                    if (e.target.files?.length) addPendingFiles(e.target.files)
+                    e.target.value = ''
+                  }}
+                />
+                <textarea
+                  ref={textareaRef}
+                  value={inputValue}
+                  onChange={e => setInputValue(e.target.value)}
+                  onKeyDown={handleKeyDown}
+                  placeholder={
+                    uploadingFile
+                      ? `Indexing ${uploadingFile}...`
+                      : pendingFiles.length > 0
+                        ? 'Add a question (optional), or press Enter to upload…'
+                        : 'Attach a document or ask a question… (Enter to send)'
+                  }
+                  rows={2}
+                  className="w-full bg-transparent px-1 py-2 text-sm resize-none outline-none placeholder:text-surface-800"
+                />
+              </div>
             </div>
             <button
-              onClick={handleQuery}
-              disabled={isLoading || !inputValue.trim()}
+              onClick={handleSend}
+              disabled={!canSend}
+              title={pendingFiles.length > 0 && !inputValue.trim() ? 'Upload' : 'Send'}
               className="flex-shrink-0 w-12 h-12 rounded-full bg-brand-500 hover:bg-brand-600 disabled:opacity-40 disabled:cursor-not-allowed flex items-center justify-center transition-all hover:scale-105 active:scale-95 shadow-soft"
             >
-              {isLoading ? (
+              {isSending ? (
                 <Loader2 className="w-4 h-4 text-white animate-spin" />
               ) : (
                 <Send className="w-4 h-4 text-white" />
@@ -492,4 +549,10 @@ export default function QueryPage() {
       </div>
     </div>
   )
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
 }
