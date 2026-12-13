@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import BinaryIO
 
-from langchain_text_splitters import RecursiveCharacterTextSplitter
+from app.services.text_splitter import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
 from langchain_community.document_loaders import PyPDFLoader, TextLoader, Docx2txtLoader
 
