@@ -26,8 +26,14 @@ class Settings(BaseSettings):
 
     # Groq LLM
     GROQ_API_KEY: str = ""
-    GROQ_MODEL: str = "llama-3.3-70b-versatile"
-    GROQ_FAST_MODEL: str = "llama-3.1-8b-instant"
+    GROQ_MODEL: str = "openai/gpt-oss-120b"
+    GROQ_FAST_MODEL: str = "openai/gpt-oss-20b"
+    # Tried in order when the configured model is retired / unavailable on Groq.
+    GROQ_FALLBACK_MODELS: List[str] = [
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+    ]
 
     # ChromaDB
     CHROMA_PERSIST_DIR: str = "./data/chroma"

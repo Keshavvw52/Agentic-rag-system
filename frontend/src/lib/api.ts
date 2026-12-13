@@ -10,6 +10,7 @@ import type {
   Trace,
   User,
 } from '@/types'
+import { useAuthStore } from '@/store'
 
 interface LoginPayload {
   email: string
@@ -62,15 +63,31 @@ interface ThresholdConfig {
   enable_llm_knowledge: boolean
 }
 
-const api = axios.create({
-  baseURL: import.meta.env.VITE_API_BASE_URL || '/api',
-})
-
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api'
 
+const api = axios.create({
+  baseURL: API_BASE_URL,
+})
+
+const getToken = (): string | null => useAuthStore.getState().token
+
+/**
+ * The JWT expires (24h by default) but the auth state is persisted in
+ * localStorage, so a stale token would leave the user "logged in" with every
+ * request failing. On a 401 from an authenticated request, clear the session
+ * and send the user back to the login page.
+ */
+const handleSessionExpired = () => {
+  if (!useAuthStore.getState().isAuthenticated) return
+  useAuthStore.getState().logout()
+  toast.error('Your session has expired. Please sign in again.', { id: 'session-expired' })
+  if (!window.location.pathname.startsWith('/login')) {
+    window.location.assign('/login')
+  }
+}
+
 api.interceptors.request.use((config) => {
-  const raw = localStorage.getItem('auth-storage')
-  const token = raw ? JSON.parse(raw)?.state?.token : null
+  const token = getToken()
 
   if (token) {
     config.headers.Authorization = `Bearer ${token}`
@@ -82,8 +99,26 @@ api.interceptors.request.use((config) => {
 api.interceptors.response.use(
   response => response,
   error => {
+    const status = error.response?.status
+    const url: string = error.config?.url || ''
+    const isAuthRequest = url.includes('/auth/login') || url.includes('/auth/signup')
+
+    if (status === 401 && !isAuthRequest) {
+      handleSessionExpired()
+      return Promise.reject(error)
+    }
+
     const detail = error.response?.data?.detail
-    toast.error(typeof detail === 'string' ? detail : 'Request failed')
+    let message = 'Request failed'
+    if (typeof detail === 'string') {
+      message = detail
+    } else if (Array.isArray(detail) && detail[0]?.msg) {
+      // FastAPI validation errors (422)
+      message = detail.map((d: { msg: string }) => d.msg).join(', ')
+    } else if (!error.response) {
+      message = 'Cannot reach the server. Please check that the backend is running.'
+    }
+    toast.error(message)
     return Promise.reject(error)
   }
 )
@@ -99,9 +134,8 @@ export const documentsApi = {
   upload: (file: File) => {
     const formData = new FormData()
     formData.append('file', file)
-    return api.post<Document>('/documents/upload', formData, {
-      headers: { 'Content-Type': 'multipart/form-data' },
-    })
+    // Let the browser set the multipart Content-Type (including the boundary).
+    return api.post<Document>('/documents/upload', formData)
   },
   delete: (id: string) => api.delete<{ message: string }>(`/documents/${id}`),
 }
@@ -117,8 +151,7 @@ export const queryApi = {
       onComplete: (result: QueryResponse) => void
     }
   ) => {
-    const raw = localStorage.getItem('auth-storage')
-    const token = raw ? JSON.parse(raw)?.state?.token : null
+    const token = getToken()
 
     const response = await fetch(`${API_BASE_URL}/query/stream`, {
       method: 'POST',
@@ -128,6 +161,11 @@ export const queryApi = {
       },
       body: JSON.stringify({ query }),
     })
+
+    if (response.status === 401) {
+      handleSessionExpired()
+      throw new Error('Session expired')
+    }
 
     if (!response.ok) {
       let detail = 'Query failed'
