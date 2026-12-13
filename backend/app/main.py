@@ -1,3 +1,14 @@
+import sys
+
+# Memory guard (must run before any langchain import).
+# langchain_core / langchain_text_splitters eagerly import optional heavy
+# libraries whenever they are installed in the environment (PyTorch alone is
+# ~400 MB of RAM), and a stale build environment may still contain them. The
+# app never uses these (models run on ONNX Runtime), so mark them as
+# unavailable; the libraries that probe for them treat that as "not installed".
+for _heavy_module in ("torch", "transformers", "sentence_transformers", "nltk", "spacy", "konlpy"):
+    sys.modules.setdefault(_heavy_module, None)  # type: ignore[arg-type]
+
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
