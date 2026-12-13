@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     # Embeddings
     EMBEDDING_MODEL: str = "all-MiniLM-L6-v2"
     RERANKER_MODEL: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
+    # Models run on ONNX Runtime (no PyTorch) to fit small instances.
+    ONNX_NUM_THREADS: int = 1
 
     # Web Search Fallback
     TAVILY_API_KEY: str = ""

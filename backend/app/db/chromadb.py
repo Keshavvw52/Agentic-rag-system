@@ -1,14 +1,10 @@
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import chromadb
 from chromadb.config import Settings as ChromaSettings
 from app.config.settings import settings
 
-if TYPE_CHECKING:
-    from sentence_transformers import SentenceTransformer
-
 _chroma_client: Any | None = None
-_embedding_model: Any | None = None
 
 
 async def init_chromadb():
@@ -27,12 +23,8 @@ def get_chroma_client() -> Any:
 
 
 def get_embedding_model() -> Any:
-    global _embedding_model
-    if _embedding_model is None:
-        from sentence_transformers import SentenceTransformer
-        _embedding_model = SentenceTransformer(settings.EMBEDDING_MODEL)
-        print(f"Embedding model loaded: {settings.EMBEDDING_MODEL}")
-    return _embedding_model
+    from app.services.onnx_models import get_embedder
+    return get_embedder()
 
 
 def get_user_collection(user_id: str):
@@ -56,6 +48,12 @@ def delete_user_collection(user_id: str):
 
 
 def embed_texts(texts: list[str]) -> list[list[float]]:
-    """Generate embeddings for a list of texts."""
-    model = get_embedding_model()
-    return model.encode(texts, normalize_embeddings=True).tolist()
+    """Generate normalized all-MiniLM-L6-v2 embeddings (ONNX Runtime, no PyTorch)."""
+    from app.services.onnx_models import embed
+    return embed(texts)
+
+
+async def embed_texts_async(texts: list[str]) -> list[list[float]]:
+    """Embed in a worker thread so the event loop (and health checks) stay responsive."""
+    import asyncio
+    return await asyncio.to_thread(embed_texts, texts)

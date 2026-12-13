@@ -9,10 +9,11 @@ from datetime import datetime, timezone
 from typing import BinaryIO
 
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_community.document_loaders import PyPDFLoader, TextLoader, Docx2txtLoader, UnstructuredPDFLoader
+from langchain_core.documents import Document
+from langchain_community.document_loaders import PyPDFLoader, TextLoader, Docx2txtLoader
 
 from app.config.settings import settings
-from app.db.chromadb import get_user_collection, embed_texts
+from app.db.chromadb import get_user_collection, embed_texts_async
 from app.db.mongodb import get_database
 
 
@@ -69,7 +70,7 @@ async def ingest_document(
 
     # Generate embeddings
     texts = [c["text"] for c in chunks]
-    embeddings = embed_texts(texts)
+    embeddings = await embed_texts_async(texts)
 
     # Store in ChromaDB (user-isolated collection)
     collection = get_user_collection(user_id)
@@ -126,8 +127,8 @@ async def _extract_text(file_bytes: bytes, filename: str, file_ext: str) -> list
 
         docs = loader.load()
         if file_ext == "pdf" and not _has_meaningful_text(docs):
-            loader = UnstructuredPDFLoader(tmp_path, mode="single")
-            docs = loader.load()
+            # Second extractor for PDFs pypdf cannot read well.
+            docs = _extract_pdf_with_pdfium(tmp_path, filename) or docs
 
         chunks = text_splitter.split_documents(docs)
         meaningful_chunks = [
@@ -137,6 +138,29 @@ async def _extract_text(file_bytes: bytes, filename: str, file_ext: str) -> list
         return meaningful_chunks
     finally:
         os.unlink(tmp_path)
+
+
+def _extract_pdf_with_pdfium(path: str, filename: str) -> list:
+    try:
+        import pypdfium2 as pdfium
+
+        pdf = pdfium.PdfDocument(path)
+        try:
+            docs = []
+            for i in range(len(pdf)):
+                page = pdf[i]
+                text_page = page.get_textpage()
+                text = text_page.get_text_range()
+                text_page.close()
+                page.close()
+                if text.strip():
+                    docs.append(Document(page_content=text, metadata={"source": filename, "page": i}))
+            return docs
+        finally:
+            pdf.close()
+    except Exception as e:
+        print(f"[Ingestion] pdfium extraction failed: {e}")
+        return []
 
 
 def _has_meaningful_text(docs: list) -> bool:
