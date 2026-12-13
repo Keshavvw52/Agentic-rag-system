@@ -1,15 +1,11 @@
 import asyncio
-from typing import TYPE_CHECKING, Optional
+from typing import Optional
 from rank_bm25 import BM25Okapi
 
 from app.config.settings import settings
-from app.db.chromadb import get_user_collection, embed_texts
+from app.db.chromadb import get_user_collection, embed_texts_async
 from app.schemas.schemas import RetrievalStrategy
-
-if TYPE_CHECKING:
-    from sentence_transformers import CrossEncoder
-
-_reranker: "CrossEncoder | None" = None
+from app.services.onnx_models import get_reranker
 
 
 def _looks_like_memory_query(query: str) -> bool:
@@ -39,14 +35,6 @@ def _looks_like_memory_query(query: str) -> bool:
     has_first_person = any(phrase in normalized for phrase in ("i asked", "have i asked", "my"))
 
     return has_last_or_previous and has_question_or_query and has_first_person
-
-
-def get_reranker() -> "CrossEncoder":
-    global _reranker
-    if _reranker is None:
-        from sentence_transformers import CrossEncoder
-        _reranker = CrossEncoder(settings.RERANKER_MODEL)
-    return _reranker
 
 
 async def retrieve(
@@ -79,7 +67,7 @@ async def retrieve(
 async def semantic_search(query: str, user_id: str, top_k: int) -> list[dict]:
     """Pure vector similarity search."""
     collection = get_user_collection(user_id)
-    query_emb = embed_texts([query])[0]
+    query_emb = (await embed_texts_async([query]))[0]
 
     results = collection.query(
         query_embeddings=[query_emb],
@@ -172,9 +160,14 @@ async def rerank(query: str, chunks: list[dict], top_k: int) -> list[dict]:
     if not chunks:
         return []
 
-    reranker = get_reranker()
     pairs = [(query, c["text"]) for c in chunks]
-    scores = reranker.predict(pairs)
+    try:
+        reranker = await asyncio.to_thread(get_reranker)
+        scores = await asyncio.to_thread(reranker.predict, pairs)
+    except Exception as e:
+        # Never fail a query because the reranker is unavailable; keep fusion order.
+        print(f"[Retrieval] Reranker unavailable, using hybrid scores: {e}")
+        return chunks[:top_k]
 
     for i, chunk in enumerate(chunks):
         chunk["rerank_score"] = float(scores[i])
