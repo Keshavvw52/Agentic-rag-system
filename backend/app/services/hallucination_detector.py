@@ -8,7 +8,7 @@ Hallucination detection system:
 
 import asyncio
 from app.schemas.schemas import ClaimResult, ClaimVerification
-from app.services.groq_client import call_groq_json, call_groq_with_context, call_groq
+from app.services.groq_client import call_groq_json, call_groq, fast_model
 from app.config.settings import settings
 
 CLAIM_EXTRACTION_PROMPT = """Extract ALL factual claims from this answer as a JSON list.
@@ -26,26 +26,32 @@ Respond with JSON:
 
 If there are no factual claims, return: {{"claims": []}}"""
 
-CLAIM_VERIFICATION_PROMPT = """Verify if this claim is supported by the context.
-
-Claim: "{claim}"
+CLAIM_VERIFICATION_PROMPT = """Verify each numbered claim against the context.
 
 Context:
 ---
 {context}
 ---
 
-Respond with JSON:
-{{
-  "status": "SUPPORTED|NOT_SUPPORTED|CONTRADICTED",
-  "confidence": <float 0.0-1.0>,
-  "supporting_text": "<relevant quote from context, or null if not found>"
-}}
+Claims:
+{claims}
 
-Labels:
-- SUPPORTED: Claim is directly supported by the context
-- NOT_SUPPORTED: Claim is not mentioned or verifiable from context (potential hallucination)
-- CONTRADICTED: Context explicitly contradicts the claim"""
+For EVERY claim, decide:
+- SUPPORTED: the context states it (paraphrases, reformatting of names/dates/numbers and
+  obvious restatements count as supported)
+- NOT_SUPPORTED: the context does not mention it (potential hallucination)
+- CONTRADICTED: the context explicitly says something different
+
+Respond with JSON containing one entry per claim, in order:
+{{
+  "results": [
+    {{"id": 1, "status": "SUPPORTED|NOT_SUPPORTED|CONTRADICTED", "confidence": <float 0.0-1.0>, "supporting_text": "<short quote from context or null>"}}
+  ]
+}}"""
+
+# Enough for the full answer context (up to 10 chunks of ~1000 chars).
+MAX_VERIFICATION_CONTEXT_CHARS = 12000
+CLAIMS_PER_VERIFICATION_CALL = 25
 
 REGENERATION_SYSTEM_PROMPT = """You are a precise, factual AI assistant.
 CRITICAL INSTRUCTIONS:
@@ -75,14 +81,16 @@ async def extract_claims(answer: str) -> list[str]:
 
     try:
         result = await call_groq_json(
-            CLAIM_EXTRACTION_PROMPT.format(answer=answer),
+            CLAIM_EXTRACTION_PROMPT.format(answer=answer[:6000]),
             system_prompt="You are a fact extraction expert. Extract atomic factual claims from text.",
-            max_tokens=500,
+            max_tokens=1200,
             temperature=0.0,
+            model=fast_model(),
         )
         claims = result.get("claims", [])
-        return [c.strip() for c in claims if c.strip()]
-    except Exception:
+        return [c.strip() for c in claims if isinstance(c, str) and c.strip()]
+    except Exception as e:
+        print(f"[Hallucination] Claim extraction failed: {e}")
         return []
 
 
@@ -90,62 +98,88 @@ async def verify_claims(
     claims: list[str],
     context: str,
 ) -> list[ClaimResult]:
-    """Verify each claim against the retrieved context."""
+    """
+    Verify claims against the context, many claims per LLM call.
+
+    One call per claim used to fire dozens of concurrent requests, hit the
+    provider's rate limits, and count every failed request as a
+    hallucination. Claims that could not be verified because of an error
+    are now left out of the results (and the score) instead.
+    """
     if not claims:
         return []
 
-    # Verify claims concurrently
-    tasks = [_verify_single_claim(claim, context) for claim in claims]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
+    context = context[:MAX_VERIFICATION_CONTEXT_CHARS]
+    batches = [
+        claims[i:i + CLAIMS_PER_VERIFICATION_CALL]
+        for i in range(0, len(claims), CLAIMS_PER_VERIFICATION_CALL)
+    ]
+    batch_results = await asyncio.gather(
+        *[_verify_claim_batch(batch, context) for batch in batches],
+        return_exceptions=True,
+    )
 
-    claim_results = []
-    for claim, result in zip(claims, results):
+    claim_results: list[ClaimResult] = []
+    for batch, result in zip(batches, batch_results):
         if isinstance(result, Exception):
-            claim_results.append(ClaimResult(
-                claim=claim,
-                status=ClaimVerification.NOT_SUPPORTED,
-                confidence=0.0,
-            ))
-        else:
-            claim_results.append(result)
-
+            print(f"[Hallucination] Verification batch failed, {len(batch)} claims left unverified: {result}")
+            continue
+        claim_results.extend(result)
     return claim_results
 
 
-async def _verify_single_claim(claim: str, context: str) -> ClaimResult:
-    """Verify a single claim against context."""
-    # Truncate context for verification
-    context_truncated = context[:3000] if len(context) > 3000 else context
+async def _verify_claim_batch(claims: list[str], context: str) -> list[ClaimResult]:
+    numbered = "\n".join(f"{i + 1}. {claim}" for i, claim in enumerate(claims))
+    last_error: Exception | None = None
 
-    try:
-        result = await call_groq_json(
-            CLAIM_VERIFICATION_PROMPT.format(
-                claim=claim,
-                context=context_truncated,
-            ),
-            system_prompt="You are a fact verification expert. Check if claims are supported by context.",
-            max_tokens=200,
-            temperature=0.0,
-        )
-
-        status_str = result.get("status", "NOT_SUPPORTED").upper()
+    for _ in range(2):
         try:
-            status = ClaimVerification(status_str)
-        except ValueError:
-            status = ClaimVerification.NOT_SUPPORTED
+            result = await call_groq_json(
+                CLAIM_VERIFICATION_PROMPT.format(context=context, claims=numbered),
+                system_prompt="You are a fact verification expert. Check if claims are supported by context.",
+                max_tokens=150 + 60 * len(claims),
+                temperature=0.0,
+            )
+            entries = result.get("results", [])
+            if not isinstance(entries, list):
+                raise ValueError("Verification response has no results list")
 
-        return ClaimResult(
-            claim=claim,
-            status=status,
-            supporting_chunk=result.get("supporting_text"),
-            confidence=float(result.get("confidence", 0.5)),
-        )
-    except Exception:
-        return ClaimResult(
-            claim=claim,
-            status=ClaimVerification.NOT_SUPPORTED,
-            confidence=0.0,
-        )
+            by_id: dict[int, dict] = {}
+            for position, entry in enumerate(entries):
+                if not isinstance(entry, dict):
+                    continue
+                try:
+                    entry_id = int(entry.get("id", position + 1))
+                except (TypeError, ValueError):
+                    entry_id = position + 1
+                by_id.setdefault(entry_id, entry)
+
+            results: list[ClaimResult] = []
+            for i, claim in enumerate(claims, start=1):
+                entry = by_id.get(i)
+                if entry is None:
+                    continue  # model skipped it: unverified, not a hallucination
+                status_str = str(entry.get("status", "NOT_SUPPORTED")).upper()
+                try:
+                    status = ClaimVerification(status_str)
+                except ValueError:
+                    status = ClaimVerification.NOT_SUPPORTED
+                try:
+                    confidence = float(entry.get("confidence", 0.5))
+                except (TypeError, ValueError):
+                    confidence = 0.5
+                supporting = entry.get("supporting_text")
+                results.append(ClaimResult(
+                    claim=claim,
+                    status=status,
+                    supporting_chunk=supporting if isinstance(supporting, str) else None,
+                    confidence=max(0.0, min(1.0, confidence)),
+                ))
+            return results
+        except Exception as e:
+            last_error = e
+
+    raise last_error or RuntimeError("Claim verification failed")
 
 
 def calculate_hallucination_score(claim_results: list[ClaimResult]) -> float:

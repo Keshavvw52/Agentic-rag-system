@@ -37,6 +37,28 @@ Be concise, accurate, and well-structured.
 If the context doesn't fully answer the question, say so clearly."""
 
 
+def build_answer_context(state: AgentState) -> tuple[list[dict], str]:
+    """
+    Chunks and context text the answer is generated from. Hallucination
+    checking must use exactly the same context, otherwise accurate claims
+    drawn from chunks the verifier never saw get flagged as unsupported.
+    """
+    good_chunks = filter_relevant_chunks(
+        state.retrieved_chunks,
+        state.crag_labels,
+        [c.get("crag_score", c.get("score", 0.5)) for c in state.retrieved_chunks],
+    )
+    if not good_chunks:
+        good_chunks = state.retrieved_chunks[:5]  # fallback to top chunks
+    good_chunks = good_chunks[:10]
+
+    context = "\n\n---\n\n".join([
+        f"[Source: {c.get('metadata', {}).get('filename', 'document')}]\n{c['text']}"
+        for c in good_chunks
+    ])
+    return good_chunks, context
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -276,19 +298,7 @@ async def node_generate_answer(state: AgentState) -> AgentState:
     t = time.time()
 
     # Filter to best chunks only
-    good_chunks = filter_relevant_chunks(
-        state.retrieved_chunks,
-        state.crag_labels,
-        [c.get("crag_score", c.get("score", 0.5)) for c in state.retrieved_chunks],
-    )
-
-    if not good_chunks:
-        good_chunks = state.retrieved_chunks[:5]  # fallback to top chunks
-
-    context = "\n\n---\n\n".join([
-        f"[Source: {c['metadata'].get('filename', 'document')}]\n{c['text']}"
-        for c in good_chunks[:10]
-    ])
+    good_chunks, context = build_answer_context(state)
 
     answer = await call_groq_with_context(
         query=state.query,
@@ -335,7 +345,7 @@ async def node_hallucination_check(state: AgentState) -> AgentState:
         )
         return state
 
-    context = "\n\n".join(c["text"] for c in state.retrieved_chunks[:10])
+    _, context = build_answer_context(state)
 
     # Extract claims
     claims = await extract_claims(state.answer)
@@ -379,7 +389,7 @@ async def node_regenerate_answer(state: AgentState) -> AgentState:
     """Node 8: Re-generate with stricter grounding when hallucinations detected."""
     t = time.time()
 
-    context = "\n\n".join(c["text"] for c in state.retrieved_chunks[:10])
+    _, context = build_answer_context(state)
     new_answer = await regenerate_answer(state.query, context, state.claim_results)
 
     old_score = state.hallucination_score
@@ -424,10 +434,16 @@ async def node_confidence_scoring(state: AgentState) -> AgentState:
     """Node 9: Compute multi-factor confidence score."""
     t = time.time()
 
+    # Score the chunks the answer was actually built from.
+    if state.answer_source == AnswerSource.DOCUMENTS:
+        scored_chunks, _ = build_answer_context(state)
+    else:
+        scored_chunks = state.retrieved_chunks
+
     confidence = await compute_confidence(
         query=state.query,
         answer=state.answer,
-        chunks=state.retrieved_chunks,
+        chunks=scored_chunks,
         claim_results=state.claim_results,
         hallucination_score=state.hallucination_score,
     )

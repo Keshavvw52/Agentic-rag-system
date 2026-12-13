@@ -188,13 +188,13 @@ async def multi_query_retrieval(query: str, user_id: str, top_k: int) -> list[di
     Generate multiple query variations and merge results.
     Good for analytical queries needing broad coverage.
     """
-    from app.services.groq_client import call_groq
+    from app.services.groq_client import call_groq, fast_model
 
     # Generate 3 query variations
     prompt = f"""Generate 3 different search queries to comprehensively answer: "{query}"
 Return only the 3 queries, one per line, no numbering."""
 
-    variations_text = await call_groq(prompt, max_tokens=200, temperature=0.3)
+    variations_text = await call_groq(prompt, max_tokens=200, temperature=0.3, model=fast_model())
     variations = [q.strip() for q in variations_text.strip().split("\n") if q.strip()]
     variations = variations[:3] + [query]  # always include original
 
@@ -285,7 +285,7 @@ async def conversational_retrieval(
         if memory_chunks:
             return memory_chunks[:top_k]
 
-    from app.services.groq_client import call_groq
+    from app.services.groq_client import call_groq, fast_model
 
     # Rewrite query with context
     history_text = "\n".join([
@@ -297,7 +297,7 @@ async def conversational_retrieval(
 Rewrite this follow-up question as a standalone search query: "{query}"
 Return only the rewritten query, nothing else."""
 
-    standalone_query = await call_groq(prompt, max_tokens=100, temperature=0.1)
+    standalone_query = await call_groq(prompt, max_tokens=100, temperature=0.1, model=fast_model())
     standalone_query = standalone_query.strip()
 
     return await hybrid_search(standalone_query or query, user_id, top_k)

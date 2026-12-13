@@ -5,7 +5,7 @@ proceed, refine & retry, or trigger fallback.
 """
 
 from app.schemas.schemas import ChunkLabel
-from app.services.groq_client import call_groq_json, call_groq
+from app.services.groq_client import call_groq_json, call_groq, fast_model
 
 EVAL_SYSTEM = """You are a retrieval quality evaluator.
 For each text chunk, determine if it is relevant to answering the query.
@@ -13,22 +13,23 @@ Respond with valid JSON only."""
 
 EVAL_PROMPT = """Query: "{query}"
 
-Text chunk:
----
-{chunk}
----
+Evaluate how relevant each numbered text chunk is for answering the query.
 
-Evaluate relevance. Respond with JSON:
-{{
-  "label": "CORRECT|AMBIGUOUS|INCORRECT",
-  "relevance_score": <float 0.0-1.0>,
-  "reasoning": "<brief reason>"
-}}
+{chunks}
 
 Labels:
-- CORRECT: Chunk is directly relevant and useful for answering the query
-- AMBIGUOUS: Chunk is partially relevant or tangentially related
-- INCORRECT: Chunk is not relevant to the query"""
+- CORRECT: chunk is directly relevant and useful for answering the query
+- AMBIGUOUS: chunk is partially relevant or tangentially related
+- INCORRECT: chunk is not relevant to the query
+
+Respond with JSON containing one entry per chunk, in order:
+{{
+  "results": [
+    {{"id": 1, "label": "CORRECT|AMBIGUOUS|INCORRECT", "relevance_score": <float 0.0-1.0>}}
+  ]
+}}"""
+
+EVAL_CHUNK_CHARS = 700
 
 QUERY_REFINEMENT_PROMPT = """Original query: "{query}"
 
@@ -44,56 +45,58 @@ async def evaluate_retrieval(
     chunks: list[dict],
 ) -> tuple[list[ChunkLabel], list[float]]:
     """
-    Evaluate each chunk's relevance using LLM-as-judge.
-    Returns (labels, scores) for each chunk.
+    Grade every chunk's relevance with one LLM-as-judge call.
+    Returns (labels, scores) aligned with `chunks`.
     """
     if not chunks:
         return [], []
 
-    labels = []
-    scores = []
+    numbered = "\n\n".join(
+        f"[Chunk {i + 1}]\n{chunk['text'][:EVAL_CHUNK_CHARS]}"
+        for i, chunk in enumerate(chunks)
+    )
 
-    # Evaluate each chunk (batch for efficiency, but one at a time for accuracy)
-    import asyncio
-    tasks = [_evaluate_chunk(query, chunk["text"]) for chunk in chunks]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    for result in results:
-        if isinstance(result, Exception):
-            labels.append(ChunkLabel.AMBIGUOUS)
-            scores.append(0.5)
-        else:
-            label, score = result
-            labels.append(label)
-            scores.append(score)
-
-    return labels, scores
-
-
-async def _evaluate_chunk(query: str, chunk_text: str) -> tuple[ChunkLabel, float]:
-    """Evaluate a single chunk."""
     try:
-        # Truncate very long chunks for evaluation
-        truncated = chunk_text[:500] if len(chunk_text) > 500 else chunk_text
-
         result = await call_groq_json(
-            EVAL_PROMPT.format(query=query, chunk=truncated),
+            EVAL_PROMPT.format(query=query, chunks=numbered),
             system_prompt=EVAL_SYSTEM,
-            max_tokens=150,
+            max_tokens=100 + 40 * len(chunks),
             temperature=0.0,
+            model=fast_model(),
         )
+        entries = result.get("results", [])
+        if not isinstance(entries, list):
+            raise ValueError("Evaluation response has no results list")
+    except Exception as e:
+        print(f"[CRAG] Batch evaluation failed, marking chunks ambiguous: {e}")
+        entries = []
 
-        label_str = result.get("label", "AMBIGUOUS").upper()
+    by_id: dict[int, dict] = {}
+    for position, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            continue
         try:
-            label = ChunkLabel(label_str)
+            entry_id = int(entry.get("id", position + 1))
+        except (TypeError, ValueError):
+            entry_id = position + 1
+        by_id.setdefault(entry_id, entry)
+
+    labels: list[ChunkLabel] = []
+    scores: list[float] = []
+    for i in range(1, len(chunks) + 1):
+        entry = by_id.get(i, {})
+        try:
+            label = ChunkLabel(str(entry.get("label", "AMBIGUOUS")).upper())
         except ValueError:
             label = ChunkLabel.AMBIGUOUS
+        try:
+            score = float(entry.get("relevance_score", 0.5))
+        except (TypeError, ValueError):
+            score = 0.5
+        labels.append(label)
+        scores.append(max(0.0, min(1.0, score)))
 
-        score = float(result.get("relevance_score", 0.5))
-        return label, score
-
-    except Exception:
-        return ChunkLabel.AMBIGUOUS, 0.5
+    return labels, scores
 
 
 def decide_crag_action(labels: list[ChunkLabel]) -> str:
@@ -130,6 +133,7 @@ async def refine_query(query: str, chunks: list[dict]) -> str:
         system_prompt="You are a search query optimization expert.",
         max_tokens=100,
         temperature=0.2,
+        model=fast_model(),
     )
     return refined.strip() or query
 
