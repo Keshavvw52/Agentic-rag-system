@@ -1,5 +1,5 @@
 from app.schemas.schemas import QueryType, RetrievalStrategy
-from app.services.groq_client import call_groq_json
+from app.services.groq_client import call_groq_json, fast_model
 from app.config.settings import settings
 
 
@@ -140,6 +140,7 @@ async def classify_query(
             system_prompt=CLASSIFICATION_SYSTEM_PROMPT,
             max_tokens=200,
             temperature=0.0,
+            model=fast_model(),
         )
 
         query_type_str = result.get("query_type", "FACTUAL").upper()

@@ -5,34 +5,30 @@ Formula: 0.3 * retrieval_relevance + 0.3 * faithfulness + 0.2 * context_coverage
 """
 
 from app.schemas.schemas import ConfidenceBreakdown, ConfidenceLabel, ClaimResult, ClaimVerification
-from app.services.groq_client import call_groq_json
+from app.services.groq_client import call_groq_json, fast_model
 from app.config.settings import settings
 
-COVERAGE_PROMPT = """Does the context provide enough information to fully answer the question?
+QUALITY_PROMPT = """Evaluate an answer produced by a document question-answering system.
 
 Question: {query}
 
-Context (first 2000 chars):
+Context the answer was based on:
+---
 {context}
+---
 
-Rate the coverage 0.0-1.0:
-- 1.0: Context fully answers the question
-- 0.5: Context partially answers the question  
-- 0.0: Context does not contain information to answer
+Answer:
+---
+{answer}
+---
 
-Respond with JSON: {{"coverage_score": <float 0.0-1.0>, "reasoning": "<brief>"}}"""
+Rate two things from 0.0 to 1.0:
+- coverage_score: does the context contain enough information to fully answer the question?
+  (1.0 = fully, 0.5 = partially, 0.0 = not at all)
+- coherence_score: is the answer well-structured, clear, and directly addressing the question?
+  (1.0 = excellent, 0.5 = partial or unclear, 0.0 = incoherent, off-topic, or a refusal)
 
-COHERENCE_PROMPT = """Rate the quality and coherence of this answer.
-
-Question: {query}
-Answer: {answer}
-
-Rate 0.0-1.0:
-- 1.0: Well-structured, directly addresses the question, clear and comprehensive
-- 0.5: Partially addresses the question or lacks clarity
-- 0.0: Incoherent, off-topic, or refuses to answer
-
-Respond with JSON: {{"coherence_score": <float 0.0-1.0>, "reasoning": "<brief>"}}"""
+Respond with JSON: {{"coverage_score": <float>, "coherence_score": <float>, "reasoning": "<brief>"}}"""
 
 
 async def compute_confidence(
@@ -45,8 +41,6 @@ async def compute_confidence(
     """
     Compute the full multi-factor confidence score.
     """
-    import asyncio
-
     context = "\n\n".join(c["text"] for c in chunks[:10])
 
     # 1. Retrieval Relevance: average of chunk scores
@@ -55,18 +49,8 @@ async def compute_confidence(
     # 2. Faithfulness: inverse of hallucination score
     faithfulness = max(0.0, 1.0 - hallucination_score)
 
-    # 3. Context Coverage and 4. Coherence (async LLM calls)
-    coverage_score, coherence_score = await asyncio.gather(
-        _compute_coverage(query, context),
-        _compute_coherence(query, answer),
-        return_exceptions=True,
-    )
-
-    # Fallback if LLM calls fail
-    if isinstance(coverage_score, Exception):
-        coverage_score = 0.5
-    if isinstance(coherence_score, Exception):
-        coherence_score = 0.5
+    # 3. Context Coverage and 4. Coherence (one LLM call)
+    coverage_score, coherence_score = await _compute_quality(query, context, answer)
 
     # Weighted formula
     final_score = (
@@ -91,39 +75,35 @@ async def compute_confidence(
 
 
 def _compute_retrieval_relevance(chunks: list[dict]) -> float:
-    """Average relevance score of retrieved chunks."""
+    """
+    Average relevance of the chunks the answer was built from.
+
+    Prefers the LLM judge's relevance score (crag_score). The raw retrieval
+    scores are min-max normalised per query (the weakest chunk is always 0),
+    which made this factor look poor even for good retrievals.
+    """
     if not chunks:
         return 0.0
-    scores = [c.get("score", 0.5) for c in chunks]
-    return sum(scores) / len(scores)
+    scores = [float(c.get("crag_score", c.get("score", 0.5))) for c in chunks]
+    return max(0.0, min(1.0, sum(scores) / len(scores)))
 
 
-async def _compute_coverage(query: str, context: str) -> float:
-    """LLM-based context coverage scoring."""
+async def _compute_quality(query: str, context: str, answer: str) -> tuple[float, float]:
+    """LLM-based context coverage and answer coherence, in a single call."""
     try:
         result = await call_groq_json(
-            COVERAGE_PROMPT.format(query=query, context=context[:2000]),
-            system_prompt="You are a context coverage evaluator.",
-            max_tokens=100,
-            temperature=0.0,
-        )
-        return float(result.get("coverage_score", 0.5))
-    except Exception:
-        return 0.5
-
-
-async def _compute_coherence(query: str, answer: str) -> float:
-    """LLM-based answer coherence scoring."""
-    try:
-        result = await call_groq_json(
-            COHERENCE_PROMPT.format(query=query, answer=answer[:1000]),
+            QUALITY_PROMPT.format(query=query, context=context[:6000], answer=answer[:3000]),
             system_prompt="You are an answer quality evaluator.",
-            max_tokens=100,
+            max_tokens=200,
             temperature=0.0,
+            model=fast_model(),
         )
-        return float(result.get("coherence_score", 0.5))
-    except Exception:
-        return 0.5
+        coverage = float(result.get("coverage_score", 0.5))
+        coherence = float(result.get("coherence_score", 0.5))
+        return max(0.0, min(1.0, coverage)), max(0.0, min(1.0, coherence))
+    except Exception as e:
+        print(f"[Confidence] Quality scoring failed: {e}")
+        return 0.5, 0.5
 
 
 def _get_confidence_label(score: float) -> ConfidenceLabel:

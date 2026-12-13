@@ -19,6 +19,15 @@ def get_groq_client() -> AsyncGroq:
     return _groq_client
 
 
+def fast_model() -> str:
+    """Smaller model for judging/classification calls.
+
+    Groq rate limits are per model, so routing the many small evaluation
+    calls here keeps the main model's quota for writing answers.
+    """
+    return settings.GROQ_FAST_MODEL or settings.GROQ_MODEL
+
+
 def _candidate_models(model: Optional[str]) -> list[str]:
     """Requested model first, then configured fallbacks, skipping known-dead ones."""
     ordered: list[str] = []
@@ -44,7 +53,7 @@ def _completion_kwargs(model: str, max_tokens: int) -> dict[str, Any]:
         # Reasoning tokens count toward max_tokens; keep reasoning light and
         # leave headroom so the visible answer is never truncated to empty.
         kwargs["reasoning_effort"] = "low"
-        kwargs["max_tokens"] = max_tokens + 1024
+        kwargs["max_tokens"] = max_tokens + 512
     elif model.startswith("qwen/"):
         kwargs["reasoning_effort"] = "none"
     return kwargs

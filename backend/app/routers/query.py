@@ -30,10 +30,10 @@ from app.graph.agentic_pipeline import (
     should_retry_or_fallback,
     should_regenerate,
     _add_trace,
+    build_answer_context,
     ANSWER_SYSTEM_PROMPT,
 )
 from app.services.retrieval import retrieve, RetrievalStrategy
-from app.services.corrective_rag import filter_relevant_chunks
 from app.services.fallback_chain import fallback_abstain, search_web_results, WEB_SEARCH_SYSTEM, LLM_KNOWLEDGE_SYSTEM
 from app.services.groq_client import call_groq_stream, call_groq_with_context, call_groq_with_context_stream
 from app.services.query_router import looks_like_document_query
@@ -284,18 +284,7 @@ async def agentic_query_stream(
                         yield event
                     break
 
-                good_chunks = filter_relevant_chunks(
-                    state.retrieved_chunks,
-                    state.crag_labels,
-                    [c.get("crag_score", c.get("score", 0.5)) for c in state.retrieved_chunks],
-                )
-                if not good_chunks:
-                    good_chunks = state.retrieved_chunks[:5]
-
-                context = "\n\n---\n\n".join([
-                    f"[Source: {c['metadata'].get('filename', 'document')}]\n{c['text']}"
-                    for c in good_chunks[:10]
-                ])
+                good_chunks, context = build_answer_context(state)
 
                 yield _serialize_event("status", {"message": "Generating answer..."})
                 answer_started_at = time.time()
