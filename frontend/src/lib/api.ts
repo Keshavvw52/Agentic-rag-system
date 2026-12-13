@@ -71,6 +71,15 @@ const api = axios.create({
 
 const getToken = (): string | null => useAuthStore.getState().token
 
+/** The user's IANA timezone, so the backend knows what "today" means for them. */
+const getTimezone = (): string | undefined => {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || undefined
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * The JWT expires (24h by default) but the auth state is persisted in
  * localStorage, so a stale token would leave the user "logged in" with every
@@ -141,7 +150,7 @@ export const documentsApi = {
 }
 
 export const queryApi = {
-  agentic: (query: string) => api.post<QueryResponse>('/query', { query }),
+  agentic: (query: string) => api.post<QueryResponse>('/query', { query, timezone: getTimezone() }),
   agenticStream: async (
     query: string,
     handlers: {
@@ -159,7 +168,7 @@ export const queryApi = {
         'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
-      body: JSON.stringify({ query }),
+      body: JSON.stringify({ query, timezone: getTimezone() }),
     })
 
     if (response.status === 401) {
@@ -221,7 +230,7 @@ export const queryApi = {
       if (done) break
     }
   },
-  simple: (query: string) => api.post<SimpleQueryResponse>('/query/simple', { query }),
+  simple: (query: string) => api.post<SimpleQueryResponse>('/query/simple', { query, timezone: getTimezone() }),
   trace: (queryId: string) => api.get<Trace>(`/query/${queryId}/trace`),
   claims: (queryId: string) => api.get<ClaimsResponse>(`/query/${queryId}/claims`),
 }

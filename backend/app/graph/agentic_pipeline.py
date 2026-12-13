@@ -28,6 +28,7 @@ from app.services.corrective_rag import evaluate_retrieval, decide_crag_action, 
 from app.services.hallucination_detector import extract_claims, verify_claims, calculate_hallucination_score, regenerate_answer
 from app.services.confidence_scorer import compute_confidence
 from app.services.fallback_chain import fallback_web_search, fallback_llm_knowledge, fallback_abstain
+from app.services.web_search import date_instructions, describe_now, results_as_chunks, user_now
 from app.services.groq_client import call_groq_with_context
 from app.config.settings import settings
 
@@ -35,6 +36,25 @@ ANSWER_SYSTEM_PROMPT = """You are a helpful, accurate AI assistant.
 Answer questions based on the provided context.
 Be concise, accurate, and well-structured.
 If the context doesn't fully answer the question, say so clearly."""
+
+
+def answer_system_prompt(state: AgentState) -> str:
+    """Document-answer system prompt, including the user's current date."""
+    return f"{ANSWER_SYSTEM_PROMPT}\n\n{date_instructions(user_now(state.user_timezone))}"
+
+
+def build_web_context(state: AgentState) -> str:
+    """Context text for an answer generated from web search results."""
+    return "\n\n---\n\n".join(
+        f"[Source: {c.get('metadata', {}).get('source', 'web')}]\n{c['text']}"
+        for c in state.retrieved_chunks[:6]
+    )
+
+
+def store_web_results(state: AgentState, web_results: list[dict]) -> None:
+    """Replace document chunks with web results (labels no longer apply)."""
+    state.retrieved_chunks = results_as_chunks(web_results)
+    state.crag_labels = []
 
 
 def build_answer_context(state: AgentState) -> tuple[list[dict], str]:
@@ -252,24 +272,22 @@ async def node_fallback_handler(state: AgentState) -> AgentState:
         )
         return state
 
-    # Level 2: Web search
-    if settings.USE_TAVILY or True:  # Try DuckDuckGo always
-        try:
-            answer, source, web_results = await fallback_web_search(state.query)
-            if answer:
-                state.fallback_used = True
-                state.fallback_level = 2
-                state.retrieved_chunks = [
-                    {"text": r.get("content", ""), "score": 0.5, "metadata": {"source": r.get("url", "")}}
-                    for r in web_results
-                ]
-        except Exception as e:
-            print(f"Web search fallback failed: {e}")
+    now = user_now(state.user_timezone)
+
+    # Level 2: Web search (Tavily if configured, else DuckDuckGo)
+    try:
+        answer, source, web_results = await fallback_web_search(state.query, now)
+        if answer:
+            state.fallback_used = True
+            state.fallback_level = 2
+            store_web_results(state, web_results)
+    except Exception as e:
+        print(f"Web search fallback failed: {e}")
 
     # Level 3: LLM knowledge
     if not answer:
         try:
-            answer, source = await fallback_llm_knowledge(state.query)
+            answer, source = await fallback_llm_knowledge(state.query, now)
             state.fallback_used = True
             state.fallback_level = 3
         except Exception as e:
@@ -303,7 +321,7 @@ async def node_generate_answer(state: AgentState) -> AgentState:
     answer = await call_groq_with_context(
         query=state.query,
         context=context,
-        system_prompt=ANSWER_SYSTEM_PROMPT,
+        system_prompt=answer_system_prompt(state),
         max_tokens=1500,
         temperature=0.1,
     )
@@ -335,25 +353,33 @@ async def node_hallucination_check(state: AgentState) -> AgentState:
     """Node 7: Extract claims, verify against context, score hallucinations."""
     t = time.time()
 
-    if not state.answer or state.answer_source != AnswerSource.DOCUMENTS:
-        # Skip for fallback answers
+    if not state.answer or state.answer_source not in (AnswerSource.DOCUMENTS, AnswerSource.WEB_SEARCH):
+        # Nothing to verify against (general knowledge / abstained)
         _add_trace(state, "hallucination_check",
-            "Skipped (non-document answer)",
+            "Skipped (no source context to verify against)",
             f"Answer source: {state.answer_source.value}",
             {"skipped": True},
             t,
         )
         return state
 
-    _, context = build_answer_context(state)
+    is_web = state.answer_source == AnswerSource.WEB_SEARCH
+    if is_web:
+        context = build_web_context(state)
+    else:
+        _, context = build_answer_context(state)
 
     # Extract claims
     claims = await extract_claims(state.answer)
     state.claims = claims
 
-    # Verify claims
+    # Verify claims (web answers are also checked for stale/out-of-date claims)
     if claims:
-        claim_results = await verify_claims(claims, context)
+        claim_results = await verify_claims(
+            claims,
+            context,
+            current_date=describe_now(user_now(state.user_timezone)) if is_web else None,
+        )
         state.claim_results = claim_results
         state.hallucination_score = calculate_hallucination_score(claim_results)
     else:
@@ -498,6 +524,8 @@ def should_retry_or_fallback(state: AgentState) -> str:
 
 def should_regenerate(state: AgentState) -> str:
     """After hallucination check: regenerate or score confidence."""
+    if state.answer_source != AnswerSource.DOCUMENTS:
+        return "confidence_scoring"  # only document answers are regenerated
     if state.hallucination_score > settings.HALLUCINATION_THRESHOLD:
         # Only regenerate up to MAX_ITERATIONS times
         regen_count = sum(1 for step in state.decision_trace if step.step == "regenerate_answer")
@@ -507,7 +535,9 @@ def should_regenerate(state: AgentState) -> str:
 
 
 def after_fallback(state: AgentState) -> str:
-    """After fallback: go straight to confidence scoring."""
+    """After fallback: verify web answers, otherwise go to confidence scoring."""
+    if state.answer_source == AnswerSource.WEB_SEARCH:
+        return "hallucination_check"
     return "confidence_scoring"
 
 
@@ -569,7 +599,7 @@ def build_agentic_graph():
     graph.add_conditional_edges(
         "fallback_handler",
         after_fallback,
-        {"confidence_scoring": "confidence_scoring"},
+        {"hallucination_check": "hallucination_check", "confidence_scoring": "confidence_scoring"},
     )
 
     return graph.compile()
@@ -591,6 +621,7 @@ async def run_agentic_pipeline(
     user_id: str,
     query_id: str,
     conversation_history: list[dict] | None = None,
+    user_timezone: str | None = None,
 ) -> AgentState:
     """
     Execute the full agentic RAG pipeline.
@@ -603,6 +634,7 @@ async def run_agentic_pipeline(
         user_id=user_id,
         query=query,
         conversation_history=conversation_history or [],
+        user_timezone=user_timezone,
     )
 
     start = time.time()

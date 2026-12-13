@@ -135,6 +135,7 @@ class AgentState(BaseModel):
     # Input
     query: str
     conversation_history: list[dict] = []
+    user_timezone: Optional[str] = None  # IANA name, e.g. "Asia/Kolkata"
 
     # Classification
     query_type: Optional[QueryType] = None
@@ -183,6 +184,8 @@ class AgentState(BaseModel):
 class QueryRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=2000)
     conversation_id: Optional[str] = None
+    # Browser timezone (IANA name), so "today" means the user's today.
+    timezone: Optional[str] = Field(default=None, max_length=64)
 
 
 class QueryResponse(BaseModel):

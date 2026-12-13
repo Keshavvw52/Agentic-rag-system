@@ -30,11 +30,18 @@ from app.graph.agentic_pipeline import (
     should_retry_or_fallback,
     should_regenerate,
     _add_trace,
+    answer_system_prompt,
     build_answer_context,
-    ANSWER_SYSTEM_PROMPT,
+    store_web_results,
 )
 from app.services.retrieval import retrieve, RetrievalStrategy
-from app.services.fallback_chain import fallback_abstain, search_web_results, WEB_SEARCH_SYSTEM, LLM_KNOWLEDGE_SYSTEM
+from app.services.fallback_chain import (
+    fallback_abstain,
+    search_web_results,
+    build_web_answer_prompts,
+    build_llm_knowledge_prompts,
+)
+from app.services.web_search import user_now
 from app.services.groq_client import call_groq_stream, call_groq_with_context, call_groq_with_context_stream
 from app.services.query_router import looks_like_document_query
 
@@ -159,21 +166,13 @@ async def _stream_fallback_answer(state: AgentState) -> AsyncIterator[str]:
         )
         return
 
-    web_results, provider = await search_web_results(state.query)
+    now = user_now(state.user_timezone)
+    web_results, provider = await search_web_results(state.query, now)
 
     if web_results:
-        results_text = "\n\n".join([
-            f"Source: {r.get('url', 'Web')}\n{r.get('content', r.get('snippet', ''))}"
-            for r in web_results[:5]
-        ])
-
+        prompt, system_prompt = build_web_answer_prompts(state.query, web_results, provider, now)
         answer_parts: list[str] = []
-        async for chunk in call_groq_stream(
-            f"Web search results for: {state.query}\n\n{results_text}\n\nAnswer the question based on these results.",
-            system_prompt=f"{WEB_SEARCH_SYSTEM}\nThe search provider used was: {provider}.",
-            max_tokens=1000,
-            temperature=0.1,
-        ):
+        async for chunk in call_groq_stream(prompt, system_prompt=system_prompt, max_tokens=1000, temperature=0.1):
             answer_parts.append(chunk)
             yield _serialize_event("answer_delta", {"text": chunk})
 
@@ -181,18 +180,11 @@ async def _stream_fallback_answer(state: AgentState) -> AsyncIterator[str]:
         state.answer_source = AnswerSource.WEB_SEARCH
         state.fallback_used = True
         state.fallback_level = 2
-        state.retrieved_chunks = [
-            {"text": r.get("content", ""), "score": 0.5, "metadata": {"source": r.get("url", "")}}
-            for r in web_results
-        ]
+        store_web_results(state, web_results)
     else:
+        prompt, system_prompt = build_llm_knowledge_prompts(state.query, now)
         answer_parts = []
-        async for chunk in call_groq_stream(
-            f"Question: {state.query}\n\nAnswer from your general knowledge. Start your response with: 'Based on general knowledge (not from your documents):'",
-            system_prompt=LLM_KNOWLEDGE_SYSTEM,
-            max_tokens=1000,
-            temperature=0.2,
-        ):
+        async for chunk in call_groq_stream(prompt, system_prompt=system_prompt, max_tokens=1000, temperature=0.2):
             answer_parts.append(chunk)
             yield _serialize_event("answer_delta", {"text": chunk})
 
@@ -238,6 +230,7 @@ async def agentic_query(
         user_id=user_id,
         query_id=query_id,
         conversation_history=conversation_history,
+        user_timezone=request.timezone,
     )
 
     _, response = await _persist_query_artifacts(state, query_id, request.query, user_id)
@@ -260,6 +253,7 @@ async def agentic_query_stream(
             user_id=user_id,
             query=request.query,
             conversation_history=conversation_history,
+            user_timezone=request.timezone,
         )
 
         try:
@@ -292,7 +286,7 @@ async def agentic_query_stream(
                 async for chunk in call_groq_with_context_stream(
                     query=state.query,
                     context=context,
-                    system_prompt=ANSWER_SYSTEM_PROMPT,
+                    system_prompt=answer_system_prompt(state),
                     max_tokens=1500,
                     temperature=0.1,
                 ):
@@ -319,7 +313,7 @@ async def agentic_query_stream(
                 )
                 break
 
-            if state.answer_source == AnswerSource.DOCUMENTS:
+            if state.answer_source in (AnswerSource.DOCUMENTS, AnswerSource.WEB_SEARCH):
                 yield _serialize_event("status", {"message": "Checking answer grounding..."})
                 state = await node_hallucination_check(state)
 
