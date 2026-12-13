@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     # Models run on ONNX Runtime (no PyTorch) to fit small instances.
     ONNX_NUM_THREADS: int = 1
 
+    # Timezone used for "today" when the client does not send one.
+    DEFAULT_TIMEZONE: str = "Asia/Kolkata"
+
     # Web Search Fallback
     TAVILY_API_KEY: str = ""
     USE_TAVILY: bool = False  # Falls back to DuckDuckGo if False

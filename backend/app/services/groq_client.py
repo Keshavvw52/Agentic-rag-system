@@ -1,7 +1,9 @@
 import json
+import re
+import time
 import asyncio
 from typing import Any, AsyncIterator, Optional
-from groq import AsyncGroq, NotFoundError, BadRequestError
+from groq import AsyncGroq, NotFoundError, BadRequestError, RateLimitError
 from app.config.settings import settings
 
 _groq_client: AsyncGroq | None = None
@@ -9,13 +11,22 @@ _groq_client: AsyncGroq | None = None
 # Models discovered to be unavailable (retired / no access) during this process.
 _unavailable_models: set[str] = set()
 
+# Models that hit a long rate limit (e.g. tokens-per-day): skip until this time.
+_cooldown_until: dict[str, float] = {}
+
+# Rate-limit waits up to this long are waited out on the same model; longer
+# ones (daily quotas) switch to the next model immediately.
+MAX_RATE_LIMIT_WAIT_SECONDS = 8.0
+
 
 def get_groq_client() -> AsyncGroq:
     global _groq_client
     if _groq_client is None:
         if not settings.GROQ_API_KEY:
             raise RuntimeError("GROQ_API_KEY is not configured")
-        _groq_client = AsyncGroq(api_key=settings.GROQ_API_KEY)
+        # Retries are handled below so rate limits can switch models instead
+        # of the SDK silently waiting on an exhausted quota.
+        _groq_client = AsyncGroq(api_key=settings.GROQ_API_KEY, max_retries=0)
     return _groq_client
 
 
@@ -29,12 +40,56 @@ def fast_model() -> str:
 
 
 def _candidate_models(model: Optional[str]) -> list[str]:
-    """Requested model first, then configured fallbacks, skipping known-dead ones."""
+    """
+    Requested model first, then configured fallbacks. Retired models are
+    skipped; rate-limited models are tried last (soonest-available first).
+    """
     ordered: list[str] = []
     for m in [model or settings.GROQ_MODEL, settings.GROQ_MODEL, *settings.GROQ_FALLBACK_MODELS]:
         if m and m not in ordered and m not in _unavailable_models:
             ordered.append(m)
-    return ordered or [model or settings.GROQ_MODEL]
+    if not ordered:
+        return [model or settings.GROQ_MODEL]
+
+    now = time.monotonic()
+    ready = [m for m in ordered if _cooldown_until.get(m, 0) <= now]
+    cooling = sorted((m for m in ordered if m not in ready), key=lambda m: _cooldown_until[m])
+    return ready + cooling
+
+
+def _rate_limit_wait_seconds(exc: Exception) -> float:
+    """How long the provider asks us to wait before retrying."""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) or {}
+    retry_after = headers.get("retry-after") if hasattr(headers, "get") else None
+    if retry_after:
+        try:
+            return float(retry_after)
+        except ValueError:
+            pass
+    # e.g. "Please try again in 14m6.72s" / "in 2.5s" / "in 350ms"
+    match = re.search(r"try again in\s+(?:(\d+)h)?(?:(\d+)m(?!s))?(?:([\d.]+)s)?(?:([\d.]+)ms)?", str(exc))
+    if match and any(match.groups()):
+        hours, minutes, seconds, millis = match.groups()
+        return (
+            int(hours or 0) * 3600 + int(minutes or 0) * 60
+            + float(seconds or 0) + float(millis or 0) / 1000
+        )
+    return 5.0
+
+
+async def _handle_rate_limit(model: str, exc: Exception) -> bool:
+    """
+    Returns True if the caller should retry the same model (after a short
+    wait), False if it should move on to the next model.
+    """
+    wait = _rate_limit_wait_seconds(exc)
+    if wait <= MAX_RATE_LIMIT_WAIT_SECONDS:
+        await asyncio.sleep(wait + 0.25)
+        return True
+    _cooldown_until[model] = time.monotonic() + wait
+    print(f"[Groq] Model '{model}' rate-limited for {wait:.0f}s, switching to the next model")
+    return False
 
 
 def _is_model_unavailable(exc: Exception) -> bool:
@@ -84,6 +139,10 @@ async def call_groq(
                     **_completion_kwargs(candidate, max_tokens),
                 )
                 return response.choices[0].message.content or ""
+            except RateLimitError as e:
+                last_exc = e
+                if not await _handle_rate_limit(candidate, e):
+                    break
             except Exception as e:
                 last_exc = e
                 if _is_model_unavailable(e):
@@ -135,6 +194,12 @@ async def call_groq_stream(
                         yielded = True
                         yield content
                 return
+            except RateLimitError as e:
+                last_exc = e
+                if yielded:
+                    raise
+                if not await _handle_rate_limit(candidate, e):
+                    break
             except Exception as e:
                 last_exc = e
                 # Never retry after partial output: the caller already received text.

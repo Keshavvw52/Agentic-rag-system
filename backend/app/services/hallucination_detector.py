@@ -27,7 +27,7 @@ Respond with JSON:
 If there are no factual claims, return: {{"claims": []}}"""
 
 CLAIM_VERIFICATION_PROMPT = """Verify each numbered claim against the context.
-
+{date_rules}
 Context:
 ---
 {context}
@@ -97,6 +97,7 @@ async def extract_claims(answer: str) -> list[str]:
 async def verify_claims(
     claims: list[str],
     context: str,
+    current_date: str | None = None,
 ) -> list[ClaimResult]:
     """
     Verify claims against the context, many claims per LLM call.
@@ -110,12 +111,19 @@ async def verify_claims(
         return []
 
     context = context[:MAX_VERIFICATION_CONTEXT_CHARS]
+    date_rules = ""
+    if current_date:
+        date_rules = (
+            f"\nThe current date is {current_date}. A claim that presents information as "
+            "today's/current/latest is only SUPPORTED if the context shows it is from that date; "
+            "if the context shows it is from an earlier date, mark it CONTRADICTED.\n"
+        )
     batches = [
         claims[i:i + CLAIMS_PER_VERIFICATION_CALL]
         for i in range(0, len(claims), CLAIMS_PER_VERIFICATION_CALL)
     ]
     batch_results = await asyncio.gather(
-        *[_verify_claim_batch(batch, context) for batch in batches],
+        *[_verify_claim_batch(batch, context, date_rules) for batch in batches],
         return_exceptions=True,
     )
 
@@ -128,14 +136,14 @@ async def verify_claims(
     return claim_results
 
 
-async def _verify_claim_batch(claims: list[str], context: str) -> list[ClaimResult]:
+async def _verify_claim_batch(claims: list[str], context: str, date_rules: str = "") -> list[ClaimResult]:
     numbered = "\n".join(f"{i + 1}. {claim}" for i, claim in enumerate(claims))
     last_error: Exception | None = None
 
     for _ in range(2):
         try:
             result = await call_groq_json(
-                CLAIM_VERIFICATION_PROMPT.format(context=context, claims=numbered),
+                CLAIM_VERIFICATION_PROMPT.format(context=context, claims=numbered, date_rules=date_rules),
                 system_prompt="You are a fact verification expert. Check if claims are supported by context.",
                 max_tokens=150 + 60 * len(claims),
                 temperature=0.0,

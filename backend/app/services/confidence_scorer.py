@@ -46,8 +46,12 @@ async def compute_confidence(
     # 1. Retrieval Relevance: average of chunk scores
     retrieval_relevance = _compute_retrieval_relevance(chunks)
 
-    # 2. Faithfulness: inverse of hallucination score
-    faithfulness = max(0.0, 1.0 - hallucination_score)
+    # 2. Faithfulness: inverse of hallucination score. With no verified
+    # claims there is no evidence either way, so don't award a perfect score.
+    if claim_results:
+        faithfulness = max(0.0, 1.0 - hallucination_score)
+    else:
+        faithfulness = 0.5
 
     # 3. Context Coverage and 4. Coherence (one LLM call)
     coverage_score, coherence_score = await _compute_quality(query, context, answer)
