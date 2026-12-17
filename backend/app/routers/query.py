@@ -33,6 +33,8 @@ from app.graph.agentic_pipeline import (
     answer_system_prompt,
     build_answer_context,
     store_web_results,
+    handle_fallback_without_web,
+    NO_RELIABLE_WEB_ANSWER,
 )
 from app.services.retrieval import retrieve, RetrievalStrategy
 from app.services.fallback_chain import (
@@ -108,6 +110,8 @@ async def _persist_query_artifacts(
         "retries": state.retries,
         "iterations_count": len(state.iterations),
         "total_duration_ms": state.total_duration_ms,
+        "web_search_offered": state.web_search_offered,
+        "web_answer_withheld": state.web_answer_withheld,
         "created_at": created_at,
     }
     await db.queries.insert_one(query_doc)
@@ -136,6 +140,7 @@ async def _persist_query_artifacts(
         iterations_count=len(state.iterations),
         total_duration_ms=state.total_duration_ms,
         created_at=created_at,
+        web_search_offered=state.web_search_offered,
     )
 
     return query_doc, response
@@ -148,22 +153,8 @@ async def _stream_fallback_answer(state: AgentState) -> AsyncIterator[str]:
         f"Query refinement and retry ({state.retries} attempts)",
     ]
 
-    if looks_like_document_query(state.query):
-        answer, source = fallback_abstain(state.query, attempts)
-        state.answer = answer
-        state.answer_source = source
-        state.fallback_used = True
-        state.fallback_level = 4
-        yield _serialize_event("answer_delta", {"text": answer})
-
-        _add_trace(
-            state,
-            "fallback_handler",
-            f"Fallback Level {state.fallback_level}: {state.answer_source.value}",
-            "Document-grounded query could not be answered from uploaded document chunks, so web fallback was skipped.",
-            {"fallback_level": state.fallback_level, "source": state.answer_source.value, "web_skipped": True},
-            t,
-        )
+    if await handle_fallback_without_web(state, attempts, t):
+        yield _serialize_event("answer_delta", {"text": state.answer})
         return
 
     now = user_now(state.user_timezone)
@@ -181,6 +172,13 @@ async def _stream_fallback_answer(state: AgentState) -> AsyncIterator[str]:
         state.fallback_used = True
         state.fallback_level = 2
         store_web_results(state, web_results)
+    elif state.allow_web_search:
+        # The user asked for the web; don't swap in a general-knowledge answer.
+        state.answer = NO_RELIABLE_WEB_ANSWER
+        state.answer_source = AnswerSource.ABSTAINED
+        state.fallback_used = True
+        state.fallback_level = 4
+        yield _serialize_event("answer_delta", {"text": state.answer})
     else:
         prompt, system_prompt = build_llm_knowledge_prompts(state.query, now)
         answer_parts = []
@@ -231,6 +229,7 @@ async def agentic_query(
         query_id=query_id,
         conversation_history=conversation_history,
         user_timezone=request.timezone,
+        allow_web_search=request.allow_web_search,
     )
 
     _, response = await _persist_query_artifacts(state, query_id, request.query, user_id)
@@ -254,6 +253,7 @@ async def agentic_query_stream(
             query=request.query,
             conversation_history=conversation_history,
             user_timezone=request.timezone,
+            allow_web_search=request.allow_web_search,
         )
 
         try:
@@ -316,6 +316,8 @@ async def agentic_query_stream(
             if state.answer_source in (AnswerSource.DOCUMENTS, AnswerSource.WEB_SEARCH):
                 yield _serialize_event("status", {"message": "Checking answer grounding..."})
                 state = await node_hallucination_check(state)
+                if state.web_answer_withheld:
+                    yield _serialize_event("answer_replace", {"text": state.answer})
 
                 while should_regenerate(state) == "regenerate_answer":
                     yield _serialize_event("status", {"message": "Tightening the answer to remove unsupported claims..."})

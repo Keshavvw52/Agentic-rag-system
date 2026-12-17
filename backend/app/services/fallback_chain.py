@@ -24,7 +24,12 @@ Rules:
 3. For time-sensitive questions (today, latest, current, live, scores, results, weather, prices, news), check each result's publish/observation date against the current date. Never present older information as today's or current.
 4. If no result covers what was asked for the requested date, say so plainly (e.g. "I couldn't find a result for a match played today, 14 December 2026"), then share the most recent relevant information you did find, clearly labelled with its date.
 5. For time-sensitive questions, always state the date (and time, if available) of the information you report. Always name the source.
-6. If sources disagree, say so briefly and prefer the most recent, most authoritative source."""
+6. If sources disagree, say so briefly and prefer the most recent, most authoritative source.
+7. Every factual sentence must be directly stated in a result. Do not add background, history,
+   plans or details from your own knowledge, and do not infer facts a result does not state
+   (e.g. don't work out who won from a score, or which team a score belongs to).
+8. Copy numbers, scores and names exactly, and keep each one with the team/person/event the
+   result attributes it to. Keep the answer short: report what the results say and stop."""
 
 LLM_KNOWLEDGE_SYSTEM = """You are a helpful assistant answering from general knowledge.
 IMPORTANT: This answer comes from your general training knowledge, NOT from the user's documents

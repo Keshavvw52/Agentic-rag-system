@@ -136,6 +136,9 @@ class AgentState(BaseModel):
     query: str
     conversation_history: list[dict] = []
     user_timezone: Optional[str] = None  # IANA name, e.g. "Asia/Kolkata"
+    # The user explicitly asked for a web search (after their documents
+    # did not have the answer). Never set on our own.
+    allow_web_search: bool = False
 
     # Classification
     query_type: Optional[QueryType] = None
@@ -168,6 +171,9 @@ class AgentState(BaseModel):
     # Fallback
     fallback_used: bool = False
     fallback_level: int = 0
+    has_documents: bool = False
+    web_search_offered: bool = False  # documents had no answer; ask before searching the web
+    web_answer_withheld: bool = False  # web answer failed verification and was not shown
 
     # Trace
     decision_trace: list[TraceStep] = []
@@ -186,6 +192,8 @@ class QueryRequest(BaseModel):
     conversation_id: Optional[str] = None
     # Browser timezone (IANA name), so "today" means the user's today.
     timezone: Optional[str] = Field(default=None, max_length=64)
+    # Only true when the user clicked "Search the web" for this question.
+    allow_web_search: bool = False
 
 
 class QueryResponse(BaseModel):
@@ -202,6 +210,7 @@ class QueryResponse(BaseModel):
     iterations_count: int
     total_duration_ms: float
     created_at: datetime
+    web_search_offered: bool = False
 
 
 class SimpleQueryResponse(BaseModel):
