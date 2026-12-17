@@ -18,7 +18,7 @@ import type { Document } from '@/types'
 export default function QueryPage() {
   const navigate = useNavigate()
   const {
-    agenticResult, isLoading, error,
+    currentQuery, agenticResult, isLoading, error,
     setQuery, setAgenticResult, setLoading, setError, reset
   } = useQueryStore()
   const { documents, addDocument } = useDashboardStore()
@@ -98,7 +98,6 @@ export default function QueryPage() {
         onAnswerReplace: (text) => setStreamingAnswer(text),
         onComplete: (result) => {
           setAgenticResult(result)
-          setQuery('')
           setStreamingAnswer('')
           setStreamStatus('')
         },
@@ -110,7 +109,6 @@ export default function QueryPage() {
           ? e.message
           : undefined
       setError(typeof detail === 'string' ? detail : 'Query failed')
-      setQuery('')
       setStreamingAnswer('')
       setStreamStatus('')
     } finally {
@@ -137,6 +135,7 @@ export default function QueryPage() {
       if (!q) {
         // A fresh upload without a question starts a clean view.
         reset()
+        setQuery('')
         setError(null)
       }
       const ok = await uploadPendingFiles(files)
@@ -290,6 +289,20 @@ export default function QueryPage() {
                 </motion.div>
               ))}
             </div>
+          )}
+
+          {/* The question that was asked stays above its answer */}
+          {currentQuery && (isLoading || agenticResult || error) && (
+            <motion.div
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              className="flex justify-end"
+            >
+              <div className="max-w-xl organic-card px-4 py-3 bg-brand-500/10 border-brand-500/20">
+                <p className="text-xs text-surface-800 mb-0.5">You asked</p>
+                <p className="text-sm text-surface-950 whitespace-pre-wrap break-words">{currentQuery}</p>
+              </div>
+            </motion.div>
           )}
 
           {/* Loading state */}
