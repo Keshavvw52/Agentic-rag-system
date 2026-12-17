@@ -150,7 +150,8 @@ export const documentsApi = {
 }
 
 export const queryApi = {
-  agentic: (query: string) => api.post<QueryResponse>('/query', { query, timezone: getTimezone() }),
+  agentic: (query: string, allowWebSearch = false) =>
+    api.post<QueryResponse>('/query', { query, timezone: getTimezone(), allow_web_search: allowWebSearch }),
   agenticStream: async (
     query: string,
     handlers: {
@@ -158,7 +159,8 @@ export const queryApi = {
       onAnswerDelta?: (text: string) => void
       onAnswerReplace?: (text: string) => void
       onComplete: (result: QueryResponse) => void
-    }
+    },
+    allowWebSearch = false,
   ) => {
     const token = getToken()
 
@@ -168,7 +170,7 @@ export const queryApi = {
         'Content-Type': 'application/json',
         ...(token ? { Authorization: `Bearer ${token}` } : {}),
       },
-      body: JSON.stringify({ query, timezone: getTimezone() }),
+      body: JSON.stringify({ query, timezone: getTimezone(), allow_web_search: allowWebSearch }),
     })
 
     if (response.status === 401) {

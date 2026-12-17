@@ -60,6 +60,8 @@ export interface QueryResponse {
   iterations_count: number
   total_duration_ms: number
   created_at: string
+  /** The documents had no answer; the user may choose to search the web. */
+  web_search_offered?: boolean
 }
 
 export interface SimpleQueryResponse {

@@ -13,6 +13,7 @@ import { useQueryStore, useDashboardStore } from '@/store'
 import ConfidenceBadge from '@/components/ConfidenceBadge'
 import ConfidenceBreakdownPanel from '@/components/ConfidenceBreakdownPanel'
 import SourceBadge from '@/components/SourceBadge'
+import WebSearchOffer from '@/components/WebSearchOffer'
 import type { Document } from '@/types'
 
 export default function QueryPage() {
@@ -83,7 +84,7 @@ export default function QueryPage() {
     return allOk
   }
 
-  const runQuery = async (q: string) => {
+  const runQuery = async (q: string, allowWebSearch = false) => {
     reset()
     setStreamingAnswer('')
     setStreamStatus('Preparing query...')
@@ -101,7 +102,7 @@ export default function QueryPage() {
           setStreamingAnswer('')
           setStreamStatus('')
         },
-      })
+      }, allowWebSearch)
     } catch (e) {
       const detail = e instanceof AxiosError
         ? e.response?.data?.detail
@@ -420,6 +421,14 @@ export default function QueryPage() {
                   <div className="p-5 prose prose-invert prose-sm max-w-none">
                     <ReactMarkdown>{agenticResult.answer}</ReactMarkdown>
                   </div>
+                  {agenticResult.web_search_offered && (
+                    <div className="px-5 pb-5">
+                      <WebSearchOffer
+                        disabled={isSending}
+                        onSearch={() => runQuery(agenticResult.query, true)}
+                      />
+                    </div>
+                  )}
                 </div>
 
                 {/* Confidence Breakdown */}

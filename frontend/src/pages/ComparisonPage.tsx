@@ -6,6 +6,8 @@ import { queryApi } from '@/lib/api'
 import { RadarChart, Radar, PolarGrid, PolarAngleAxis, ResponsiveContainer } from 'recharts'
 import type { QueryResponse, SimpleQueryResponse } from '@/types'
 import ConfidenceBadge from '@/components/ConfidenceBadge'
+import SourceBadge from '@/components/SourceBadge'
+import WebSearchOffer from '@/components/WebSearchOffer'
 
 export default function ComparisonPage() {
   const [query, setQuery] = useState('')
@@ -32,6 +34,16 @@ export default function ComparisonPage() {
         setLoadingSimple(false)
       }).catch(() => setLoadingSimple(false)),
     ])
+  }
+
+  // The documents had no answer and the user chose to search the web.
+  const handleWebSearch = (q: string) => {
+    setAgenticResult(null)
+    setLoadingAgentic(true)
+    queryApi.agentic(q, true)
+      .then(({ data }) => setAgenticResult(data))
+      .catch(() => {})
+      .finally(() => setLoadingAgentic(false))
   }
 
   const radarData = agenticResult ? [
@@ -96,6 +108,7 @@ export default function ComparisonPage() {
               <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
                 <div className="p-4 border-b border-timber/60 flex items-center gap-2 flex-wrap">
                   <ConfidenceBadge confidence={agenticResult.confidence} />
+                  <SourceBadge source={agenticResult.answer_source} />
                   <span className="text-xs text-surface-800">
                     {agenticResult.claims.length} claims · {agenticResult.iterations_count} iterations
                   </span>
@@ -108,6 +121,11 @@ export default function ComparisonPage() {
                 <div className="p-4 prose prose-invert prose-sm max-w-none">
                   <ReactMarkdown>{agenticResult.answer}</ReactMarkdown>
                 </div>
+                {agenticResult.web_search_offered && (
+                  <div className="px-4 pb-4">
+                    <WebSearchOffer onSearch={() => handleWebSearch(agenticResult.query)} />
+                  </div>
+                )}
               </motion.div>
             )}
             {!loadingAgentic && !agenticResult && (

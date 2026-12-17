@@ -31,6 +31,81 @@ from app.services.fallback_chain import fallback_web_search, fallback_llm_knowle
 from app.services.web_search import date_instructions, describe_now, results_as_chunks, user_now
 from app.services.groq_client import call_groq_with_context
 from app.config.settings import settings
+from app.db.mongodb import get_database
+
+NOT_IN_DOCUMENTS_ANSWER = (
+    "I couldn't find this in your documents.\n\n"
+    "Do you want me to search the web?"
+)
+NO_RELIABLE_WEB_ANSWER = "I couldn't find a reliable answer to this on the web."
+
+
+def withheld_web_answer(has_documents: bool) -> str:
+    """Shown instead of a web answer that failed the hallucination check."""
+    if has_documents:
+        return (
+            "I can't answer this from your documents, and I couldn't find a reliable "
+            "answer on the web either. The web results I found did not back up the "
+            "answer well enough, so I'm not showing it."
+        )
+    return (
+        "I couldn't find a reliable answer. The web results I found did not back up "
+        "the answer well enough, so I'm not showing it."
+    )
+
+
+async def user_has_documents(user_id: str) -> bool:
+    try:
+        return await get_database().documents.count_documents({"user_id": user_id}, limit=1) > 0
+    except Exception as e:
+        # If we can't tell, assume documents exist so the web never silently replaces them.
+        print(f"[Agent] Could not count documents: {e}")
+        return True
+
+
+async def handle_fallback_without_web(state: AgentState, attempts: list[str], t: float) -> bool:
+    """
+    Decide whether the fallback must stop before searching the web.
+    Returns True when the state already holds the final answer.
+
+    - The user has documents and did not ask for the web: say the documents
+      don't have it and offer a web search. The user decides.
+    - The question is clearly about a document the user doesn't have: abstain.
+    """
+    state.has_documents = await user_has_documents(state.user_id)
+
+    if state.allow_web_search:
+        return False
+
+    if state.has_documents:
+        state.answer = NOT_IN_DOCUMENTS_ANSWER
+        state.answer_source = AnswerSource.ABSTAINED
+        state.fallback_used = True
+        state.fallback_level = 4
+        state.web_search_offered = True
+        _add_trace(state, "fallback_handler",
+            "Not found in documents - offered web search",
+            "Your documents did not contain the answer. The web is only searched if you ask for it.",
+            {"fallback_level": 4, "source": state.answer_source.value, "web_skipped": True, "web_search_offered": True},
+            t,
+        )
+        return True
+
+    if looks_like_document_query(state.query):
+        answer, source = fallback_abstain(state.query, attempts)
+        state.answer = answer
+        state.answer_source = source
+        state.fallback_used = True
+        state.fallback_level = 4
+        _add_trace(state, "fallback_handler",
+            f"Fallback Level {state.fallback_level}: {source.value}",
+            "Document-grounded query could not be answered from uploaded document chunks, so web fallback was skipped.",
+            {"fallback_level": state.fallback_level, "source": source.value, "web_skipped": True},
+            t,
+        )
+        return True
+
+    return False
 
 ANSWER_SYSTEM_PROMPT = """You are a helpful, accurate AI assistant.
 Answer questions based on the provided context.
@@ -128,6 +203,17 @@ async def node_retrieve_documents(state: AgentState) -> AgentState:
     t = time.time()
     strategy = state.retrieval_strategy or RetrievalStrategy.HYBRID_RERANK
     query = state.refined_query or state.query
+
+    if state.allow_web_search:
+        state.retrieved_chunks = []
+        state.retrieval_scores = []
+        _add_trace(state, "retrieve_documents",
+            "Skipped document search - user asked to search the web",
+            "Your documents were already checked for this question.",
+            {"chunks_count": 0, "skipped": True},
+            t,
+        )
+        return state
 
     print(f"[Agent] Retrieving with {strategy.value} (attempt {state.retries + 1})")
 
@@ -257,19 +343,7 @@ async def node_fallback_handler(state: AgentState) -> AgentState:
     answer = ""
     source = AnswerSource.ABSTAINED
 
-    if looks_like_document_query(state.query):
-        answer, source = fallback_abstain(state.query, attempts)
-        state.answer = answer
-        state.answer_source = source
-        state.fallback_used = True
-        state.fallback_level = 4
-
-        _add_trace(state, "fallback_handler",
-            f"Fallback Level {state.fallback_level}: {source.value}",
-            "Document-grounded query could not be answered from uploaded document chunks, so web fallback was skipped.",
-            {"fallback_level": state.fallback_level, "source": source.value, "web_skipped": True},
-            t,
-        )
+    if await handle_fallback_without_web(state, attempts, t):
         return state
 
     now = user_now(state.user_timezone)
@@ -284,8 +358,9 @@ async def node_fallback_handler(state: AgentState) -> AgentState:
     except Exception as e:
         print(f"Web search fallback failed: {e}")
 
-    # Level 3: LLM knowledge
-    if not answer:
+    # Level 3: LLM knowledge (only when the user has no documents; an
+    # explicit web search never turns into a general-knowledge answer)
+    if not answer and not state.allow_web_search:
         try:
             answer, source = await fallback_llm_knowledge(state.query, now)
             state.fallback_used = True
@@ -294,6 +369,10 @@ async def node_fallback_handler(state: AgentState) -> AgentState:
             print(f"LLM knowledge fallback failed: {e}")
 
     # Level 4: Abstain
+    if not answer and state.allow_web_search:
+        answer, source = NO_RELIABLE_WEB_ANSWER, AnswerSource.ABSTAINED
+        state.fallback_used = True
+        state.fallback_level = 4
     if not answer:
         answer, source = fallback_abstain(state.query, attempts)
         state.fallback_used = True
@@ -394,10 +473,22 @@ async def node_hallucination_check(state: AgentState) -> AgentState:
     unsupported = sum(1 for c in state.claim_results if c.status != ClaimVerification.SUPPORTED)
 
     needs_regen = state.hallucination_score > settings.HALLUCINATION_THRESHOLD
+    withheld = is_web and needs_regen
+    unsupported_claims = [c.claim for c in state.claim_results if c.status != ClaimVerification.SUPPORTED]
+
+    if withheld:
+        # Web answers are never rewritten, so an unreliable one is not shown at all.
+        state.answer = withheld_web_answer(state.has_documents)
+        state.answer_source = AnswerSource.ABSTAINED
+        state.web_answer_withheld = True
+        state.claims = []
+        state.claim_results = []
 
     _add_trace(state, "hallucination_check",
-        f"Score: {state.hallucination_score:.1%} ({'REGENERATE' if needs_regen else 'PASS'})",
-        f"{len(claims)} claims: {supported} supported, {unsupported} unsupported",
+        f"Score: {state.hallucination_score:.1%} ({'REGENERATE' if needs_regen else 'PASS'})"
+        + (" - web answer withheld" if withheld else ""),
+        f"{len(claims)} claims: {supported} supported, {unsupported} unsupported"
+        + (". Web answers are not rewritten, so the unreliable answer was not shown." if withheld else ""),
         {
             "total_claims": len(claims),
             "supported": supported,
@@ -405,6 +496,8 @@ async def node_hallucination_check(state: AgentState) -> AgentState:
             "hallucination_score": state.hallucination_score,
             "threshold": settings.HALLUCINATION_THRESHOLD,
             "needs_regeneration": needs_regen,
+            "web_answer_withheld": withheld,
+            "unsupported_claims": unsupported_claims if withheld else [],
         },
         t,
     )
@@ -622,6 +715,7 @@ async def run_agentic_pipeline(
     query_id: str,
     conversation_history: list[dict] | None = None,
     user_timezone: str | None = None,
+    allow_web_search: bool = False,
 ) -> AgentState:
     """
     Execute the full agentic RAG pipeline.
@@ -635,6 +729,7 @@ async def run_agentic_pipeline(
         query=query,
         conversation_history=conversation_history or [],
         user_timezone=user_timezone,
+        allow_web_search=allow_web_search,
     )
 
     start = time.time()

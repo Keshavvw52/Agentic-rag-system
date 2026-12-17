@@ -19,6 +19,11 @@ Answer:
 A factual claim is any specific assertion of fact (numbers, names, dates, percentages, statements of fact).
 Break compound claims into individual atomic claims.
 
+Do NOT extract (these are not facts about the world and cannot be checked against sources):
+- statements about the answer itself or its search: what could or could not be found, what the
+  sources/documents do or do not contain, that no result reports something
+- caveats, disclaimers, uncertainty notes, suggestions, offers or questions to the user
+
 Respond with JSON:
 {{
   "claims": ["claim 1", "claim 2", "claim 3"]
@@ -41,6 +46,9 @@ For EVERY claim, decide:
   obvious restatements count as supported)
 - NOT_SUPPORTED: the context does not mention it (potential hallucination)
 - CONTRADICTED: the context explicitly says something different
+
+A claim that something is not reported, not mentioned or could not be found in the sources
+is SUPPORTED when the context indeed does not report it.
 
 Respond with JSON containing one entry per claim, in order:
 {{

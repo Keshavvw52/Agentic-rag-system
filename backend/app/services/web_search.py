@@ -337,7 +337,11 @@ def results_as_chunks(results: list[dict]) -> list[dict]:
     for r in results:
         published = r.get("published_date") or "unknown"
         chunks.append({
-            "text": f"Published: {published}\n{r.get('content', '')}",
+            "text": (
+                f"Title: {r.get('title', '')}\n"
+                f"Published: {published}\n"
+                f"{(r.get('content') or r.get('snippet') or '')[:1500]}"
+            ),
             "score": float(r.get("score") or 0.5),
             "metadata": {"source": r.get("url", ""), "filename": r.get("url", "web")},
         })
